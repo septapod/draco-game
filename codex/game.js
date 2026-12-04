@@ -1568,6 +1568,7 @@ const app = {
     if (this.isSending || !this.state) return false;
     const state = this.state;
     const draft = structuredClone(state);
+    this.cancelManualCapture?.();
     this.handsFree?.suspendListening();
     this.isSending = true;
     const controls = ['btn-send', 'btn-new', 'bs-new', 'btn-save', 'bs-save', 'select-player', 'select-model', 'bs-select-model'];
@@ -2118,8 +2119,14 @@ const app = {
     let capture = null;
     let transcribing = false;
     this.manualMicBusy = () => Boolean(capture || transcribing);
-    const cancelCapture = (event) => {
-      if (!capture || (event?.pointerId != null && capture.pointer !== event.pointerId)) return;
+    const showMicButton = active => {
+      const label = active ? 'Stop recording' : 'Start recording';
+      micBtn.querySelector('span').textContent = label;
+      micBtn.setAttribute('aria-pressed', String(active));
+      micBtn.title = active ? 'Stop and write down your move' : 'Start recording, or hold Space in the move box';
+    };
+    const cancelCapture = () => {
+      if (!capture) return;
       capture.cancelled = true;
       finishCapture();
     };
@@ -2131,7 +2138,11 @@ const app = {
       const take = capture;
       if (!take) return;
       take.released = true;
-      if (!isRecording) return; // Permission may still be pending.
+      showMicButton(false);
+      if (!isRecording) {
+        document.getElementById('turn-status').textContent = '';
+        return; // Permission may still be pending.
+      }
       isRecording = false;
       capture = null;
       transcribing = true;
@@ -2140,13 +2151,14 @@ const app = {
       const duration = Date.now() - recordingStartTime;
       const input = document.getElementById('input-message');
       const original = input.value;
-      const current = () => this.state === take.adventure && !document.hidden &&
+      const current = () => this.state === take.adventure && this.state.turnCount === take.turnCount &&
+        !this.isSending && !document.hidden &&
         document.getElementById('screen-adventure').classList.contains('active');
       try {
         const blob = await stopRecording();
         if (take.cancelled || !current()) return;
         if (!blob?.size || duration < 160) {
-          flashPlaceholder('Hold the mic while you speak.');
+          flashPlaceholder('Start recording and say your move.');
           return;
         }
         flashPlaceholder('Writing down your move…');
@@ -2166,16 +2178,19 @@ const app = {
         transcribing = false;
       }
     };
-    const beginCapture = async (pointer) => {
+    const beginCapture = async (source) => {
       if (capture || transcribing || this.isSending || micBtn.disabled) return;
-      const take = { pointer, adventure: this.state, released: false, cancelled: false };
+      const take = { source, adventure: this.state, turnCount: this.state.turnCount, released: false, cancelled: false };
       capture = take;
+      showMicButton(true);
       this.unlockAudio();
       this.stopSpeaking();
+      flashPlaceholder('Opening the microphone…');
       const started = await startRecording();
       if (!started) {
         capture = null;
-        flashPlaceholder('Allow microphone access, or type your move.');
+        showMicButton(false);
+        if (!take.released) flashPlaceholder('Allow microphone access, or type your move.');
         return;
       }
       if (take.released || take.cancelled || document.hidden || this.state !== take.adventure) {
@@ -2185,29 +2200,16 @@ const app = {
       }
       micBtn.classList.add('recording');
       inputRow.classList.add('recording-active');
-      flashPlaceholder(take.pointer === 'space-shortcut' || take.pointer === ' ' ?
-        'Listening. Release Space when you finish.' : 'Listening. Release when you finish.');
+      flashPlaceholder(take.source === 'space-shortcut' ?
+        'Listening. Release Space when you finish.' : 'Listening. Press Stop recording when you finish.');
     };
-    micBtn.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || capture || transcribing) return;
-      micBtn.setPointerCapture(event.pointerId);
-      beginCapture(event.pointerId);
+    micBtn.addEventListener('click', () => {
+      if (capture) finishCapture();
+      else beginCapture('button');
     });
-    micBtn.addEventListener('pointerup', event => {
-      if (capture?.pointer === event.pointerId) finishCapture();
-    });
-    micBtn.addEventListener('pointercancel', cancelCapture);
-    micBtn.addEventListener('lostpointercapture', cancelCapture);
     micBtn.addEventListener('keydown', event => {
-      if (![' ', 'Enter'].includes(event.key) || event.isComposing || event.altKey ||
-          event.ctrlKey || event.metaKey || event.shiftKey) return;
-      event.preventDefault();
-      if (!event.repeat) beginCapture(event.key);
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
     });
-    micBtn.addEventListener('keyup', event => {
-      if (capture?.pointer === event.key) { event.preventDefault(); finishCapture(); }
-    });
-    micBtn.addEventListener('blur', () => { if (typeof capture?.pointer === 'string') cancelCapture(); });
     const adventureScreen = document.getElementById('screen-adventure');
     const interactive = 'input, textarea, select, button, a[href], summary, label, audio[controls], video[controls], [contenteditable], [tabindex], [role]';
     const moveBox = document.getElementById('input-message');
@@ -2229,7 +2231,7 @@ const app = {
         clearSpacePress();
         return;
       }
-      if (event.repeat && (spacePress || capture?.pointer === 'space-shortcut')) {
+      if (event.repeat && (spacePress || capture?.source === 'space-shortcut')) {
         event.preventDefault();
         return;
       }
@@ -2266,14 +2268,14 @@ const app = {
     window.addEventListener('keyup', event => {
       if (event.key !== ' ') return;
       clearSpacePress();
-      if (capture?.pointer === 'space-shortcut') {
+      if (capture?.source === 'space-shortcut') {
         event.preventDefault();
         finishCapture();
       }
     }, true);
     moveBox.addEventListener('blur', () => {
       cancelSpacePress();
-      if (capture?.pointer === 'space-shortcut') cancelCapture();
+      if (capture?.source === 'space-shortcut') cancelCapture();
     });
     window.addEventListener('blur', this.cancelManualCapture);
     window.addEventListener('pagehide', this.cancelManualCapture);

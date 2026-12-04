@@ -51,7 +51,7 @@ class HandsFreePlay {
     }
     const names = this.game.state.players.map(player => player.name.toLowerCase());
     if (new Set(names).size < names.length) {
-      this.setStatus('These Keepers share a name. Use Hold to talk or type your team’s move.');
+      this.setStatus('These Keepers share a name. Use Start recording or type your team’s move.');
       return;
     }
     if (this.game.manualMicBusy?.() || this.input.value.trim()) {
