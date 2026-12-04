@@ -876,6 +876,11 @@ function isWhisperHallucination(text) {
   return !lower || WHISPER_HALLUCINATIONS.includes(lower);
 }
 
+// iOS Web Audio can stay silent after a microphone or Bluetooth route change.
+const useNativeNarration = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const silentAudio = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQQAAAAAAAAA';
+
 let microphoneAudioSessions = 0;
 
 function updateAudioSession() {
@@ -885,6 +890,18 @@ function updateAudioSession() {
       navigator.audioSession.type = microphoneAudioSessions ? 'play-and-record' : 'playback';
     }
   } catch { /* Use the browser's default routing if Audio Session is unavailable. */ }
+}
+
+function refreshPlaybackRoute() {
+  if (!useNativeNarration || microphoneAudioSessions) return;
+  try {
+    const session = navigator.audioSession;
+    if (session?.type === 'playback') {
+      // Force WebKit to reapply its cached output route after an interruption.
+      session.type = 'auto';
+      setTimeout(updateAudioSession, 0);
+    }
+  } catch { /* The browser still controls which physical device plays sound. */ }
 }
 
 function beginMicrophoneAudioSession() {
@@ -1194,6 +1211,7 @@ const app = {
       e.stopPropagation();
       this.unlockAudio();
       this.speak(text);
+      refreshPlaybackRoute();
     });
     msgEl.appendChild(btn);
   },
@@ -1210,12 +1228,18 @@ const app = {
   // Call on any user gesture (send, mic, TTS toggle) to unlock audio playback
   unlockAudio() {
     updateAudioSession();
+    if (useNativeNarration && !this.nativeNarrationPlayer) {
+      // Reuse the player started by this gesture for later automatic narration.
+      const player = new Audio(silentAudio);
+      this.nativeNarrationPlayer = player;
+      player.play().catch(() => {});
+    }
     if (!this.audioContext) {
       const Context = window.AudioContext || window.webkitAudioContext;
       if (!Context) return;
       this.audioContext = new Context();
     }
-    if (this.audioContext.state === 'suspended') {
+    if (this.audioContext.state !== 'running' && this.audioContext.state !== 'closed') {
       this.audioContext.resume().catch(() => {});
     }
     // Play a silent buffer to genuinely activate AudioContext on Safari/iOS.
@@ -1263,13 +1287,12 @@ const app = {
     this.renderNarrationControls();
     try {
       if (!this.audioContext) this.unlockAudio();
-      if (this.audioContext?.state === 'suspended') await this.audioContext.resume();
-      if (track !== this.narrationTrack) return;
+      const usePCM = !useNativeNarration && this.audioContext?.state === 'running';
       const response = await fetch('/api/speak', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Accept: this.audioContext?.state === 'running' ? 'audio/pcm' : 'audio/mpeg',
+          Accept: usePCM ? 'audio/pcm' : 'audio/mpeg',
         },
         body: JSON.stringify({ text: narration.slice(0, 3500) }),
         signal: track.controller.signal,
@@ -1281,7 +1304,7 @@ const app = {
         const clip = await response.blob();
         if (track !== this.narrationTrack) return;
         let buffer;
-        if (this.audioContext) {
+        if (!useNativeNarration && this.audioContext?.state === 'running') {
           try { buffer = await this.audioContext.decodeAudioData(await clip.arrayBuffer()); }
           catch { /* Let the browser decode the clip in an audio element. */ }
         }
@@ -1334,10 +1357,13 @@ const app = {
       this.renderNarrationControls();
     } else if (track?.mode === 'paused') {
       this.unlockAudio();
+      refreshPlaybackRoute();
+      this.setVoiceStatus('');
       this.playNarrationAt(track.position);
     } else {
       this.unlockAudio();
       this.speak(this.narrationText);
+      refreshPlaybackRoute();
     }
   },
 
@@ -1459,7 +1485,9 @@ const app = {
 
   loadNarrationAudio(track, clip) {
     track.url = URL.createObjectURL(clip);
-    const audio = new Audio(track.url);
+    const audio = this.nativeNarrationPlayer || new Audio();
+    audio.pause();
+    audio.src = track.url;
     track.audio = audio;
     audio.onloadedmetadata = () => this.renderNarrationControls();
     audio.onended = () => this.finishNarration(track);
@@ -1475,7 +1503,12 @@ const app = {
     if (track.audio) {
       if (track.audio.currentTime !== position) track.audio.currentTime = position;
       track.audio.play().catch(error => {
-        if (error.name !== 'AbortError' && track.mode === 'playing') this.failNarration(track);
+        if (track !== this.narrationTrack || track.mode !== 'playing' || error.name === 'AbortError') return;
+        if (error.name === 'NotAllowedError') {
+          track.mode = 'paused';
+          this.setVoiceStatus('Tap Resume to hear the narrator.');
+          this.renderNarrationControls();
+        } else this.failNarration(track);
       });
     } else if (track.duration > position) {
       track.startTime = this.audioContext.currentTime + 0.06 - position;
@@ -1524,6 +1557,8 @@ const app = {
     if (!track.complete) track.controller.abort();
     if (track.audio) {
       track.audio.onended = track.audio.onerror = track.audio.onloadedmetadata = null;
+      track.audio.removeAttribute('src');
+      track.audio.load();
       URL.revokeObjectURL(track.url);
     }
   },
@@ -2286,6 +2321,7 @@ const app = {
     document.getElementById('btn-narration-replay').addEventListener('click', () => {
       this.unlockAudio();
       this.speak(this.narrationText);
+      refreshPlaybackRoute();
     });
     document.getElementById('btn-narration-stop').addEventListener('click', () => this.stopSpeaking());
 
