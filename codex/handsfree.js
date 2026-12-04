@@ -67,13 +67,20 @@ class HandsFreePlay {
       this.game.unlockAudio(); // Keep the user activation on iOS.
       const context = this.game.audioContext;
       if (!context.audioWorklet) throw new Error('unsupported');
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-      });
-      if (this.session !== session) {
-        stream.getTracks().forEach(track => track.stop());
-        return;
+      let stream;
+      const finishAudioSession = beginMicrophoneAudioSession();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+        });
+      } finally {
+        if (!stream || this.session !== session) {
+          stream?.getTracks().forEach(track => track.stop());
+          finishAudioSession();
+        }
       }
+      if (this.session !== session) return;
+      session.finishAudioSession = finishAudioSession;
       session.stream = stream;
       stream.getAudioTracks()[0].addEventListener('ended', () => {
         if (this.session === session) this.stop('Microphone disconnected. Tap Hands-free to reconnect.');
@@ -274,6 +281,7 @@ class HandsFreePlay {
     clearTimeout(session.loadTimer);
     session.cancelLoad?.();
     session.stream?.getTracks().forEach(track => track.stop());
+    session.finishAudioSession?.();
     session.source?.disconnect();
     session.node?.disconnect();
     session.node?.port.close();

@@ -876,7 +876,30 @@ function isWhisperHallucination(text) {
   return !lower || WHISPER_HALLUCINATIONS.includes(lower);
 }
 
+let microphoneAudioSessions = 0;
+
+function updateAudioSession() {
+  // Keep narration on the playback route after the microphone closes on iOS.
+  try {
+    if (navigator.audioSession) {
+      navigator.audioSession.type = microphoneAudioSessions ? 'play-and-record' : 'playback';
+    }
+  } catch { /* Use the browser's default routing if Audio Session is unavailable. */ }
+}
+
+function beginMicrophoneAudioSession() {
+  microphoneAudioSessions++;
+  updateAudioSession();
+  return () => {
+    microphoneAudioSessions--;
+    updateAudioSession();
+  };
+}
+
+let finishRecordingAudioSession = null;
+
 async function startRecording() {
+  const finishAudioSession = beginMicrophoneAudioSession();
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -890,11 +913,13 @@ async function startRecording() {
     };
 
     mediaRecorder.start();
+    finishRecordingAudioSession = finishAudioSession;
     isRecording = true;
     recordingStartTime = Date.now();
     return true;
   } catch (err) {
     stream?.getTracks().forEach(track => track.stop());
+    finishAudioSession();
     console.error('Microphone unavailable:', err);
     return false;
   }
@@ -908,19 +933,32 @@ function getRecordingExt() {
 }
 
 function stopRecording() {
-  return new Promise((resolve) => {
-    if (!mediaRecorder || mediaRecorder.state !== 'recording') {
+  return new Promise((resolve, reject) => {
+    const recorder = mediaRecorder;
+    if (!recorder) {
       resolve(null);
       return;
     }
-    mediaRecorder.onstop = () => {
-      const blobType = recordingMimeType || 'audio/webm';
-      const blob = new Blob(audioChunks, { type: blobType });
-      // Stop all tracks
-      mediaRecorder.stream.getTracks().forEach(t => t.stop());
-      resolve(blob);
+    const closeMicrophone = () => {
+      recorder.stream.getTracks().forEach(track => track.stop());
+      finishRecordingAudioSession?.();
+      finishRecordingAudioSession = null;
     };
-    mediaRecorder.stop();
+    if (recorder.state !== 'recording') {
+      closeMicrophone();
+      resolve(null);
+      return;
+    }
+    recorder.onstop = () => {
+      closeMicrophone();
+      resolve(new Blob(audioChunks, { type: recordingMimeType || 'audio/webm' }));
+    };
+    try {
+      recorder.stop();
+    } catch (error) {
+      closeMicrophone();
+      reject(error);
+    }
   });
 }
 
@@ -1171,6 +1209,7 @@ const app = {
 
   // Call on any user gesture (send, mic, TTS toggle) to unlock audio playback
   unlockAudio() {
+    updateAudioSession();
     if (!this.audioContext) {
       const Context = window.AudioContext || window.webkitAudioContext;
       if (!Context) return;
@@ -1200,6 +1239,7 @@ const app = {
   async speak(text) {
     if (!text?.trim()) return;
     this.selectNarration(text);
+    updateAudioSession();
     this.setVoiceStatus('');
     if (this.narrationTrack) {
       this.playNarrationAt(0);
